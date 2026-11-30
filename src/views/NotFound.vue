@@ -30,8 +30,8 @@
                 {{ t('notFound.loginHint') }}
             </p>
 
-            <router-link
-                to="/"
+            <a
+                href="/"
                 class="inline-flex items-center justify-center px-8 py-3 text-base font-semibold text-white bg-primary-600 hover:bg-primary-500 rounded-full transition-all duration-300 shadow-lg shadow-primary-500/30 hover:-translate-y-1 hover:shadow-primary-500/50"
             >
                 <svg
@@ -47,7 +47,7 @@
                     />
                 </svg>
                 {{ t('actions.backToHome') }}
-            </router-link>
+            </a>
         </div>
     </div>
 </template>

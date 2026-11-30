@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { mount } from '@vue/test-utils';
 import { createPinia } from 'pinia';
+import { useSessionStore } from '../../src/stores/session.js';
 import { createI18n } from '../../src/i18n/index.js';
 import BrandLogo from '../../src/components/layout/BrandLogo.vue';
 import Login from '../../src/components/modals/Login.vue';
@@ -30,6 +31,14 @@ describe('品牌图标使用打包资源', () => {
         const img = wrapper.get('img');
         expect(img.attributes('src')).not.toBe('/logo.png');
         expect(img.attributes('src')).toMatch(/logo/i);
+        wrapper.unmount();
+    });
+
+    it('hides the return-home link on a private login page', () => {
+        const pinia = createPinia();
+        useSessionStore(pinia).publicConfig.enablePublicPage = false;
+        const wrapper = mountWithPlugins(Login, { global: { plugins: [pinia] } });
+        expect(wrapper.find('a[href="/"]').exists()).toBe(false);
         wrapper.unmount();
     });
 

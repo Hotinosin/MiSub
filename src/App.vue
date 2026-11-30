@@ -95,6 +95,7 @@
     configureAuthGuard(() => ({
         state: sessionState.value,
         loginPath: loginPath.value,
+        enablePublicPage: sessionStore.publicConfig?.enablePublicPage,
     }));
 
     const showModernNavBar = computed(() => isLoggedIn.value && layoutMode.value === 'modern');

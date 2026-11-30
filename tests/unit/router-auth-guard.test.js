@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import router, { configureAuthGuard } from '../../src/router/index.js';
 
 describe('router authentication guard', () => {
@@ -16,6 +16,24 @@ describe('router authentication guard', () => {
 
         expect(router.currentRoute.value.path).toBe('/admin-login');
         expect(router.currentRoute.value.query.redirect).toBe('/dashboard');
+    });
+
+    it('lets the server handle home navigation when the public page is disabled', async () => {
+        await router.replace('/login');
+        configureAuthGuard(() => ({
+            state: 'loggedOut',
+            loginPath: '/login',
+            enablePublicPage: false,
+        }));
+        const navigate = vi.spyOn(window.location, 'replace').mockImplementation(() => {});
+
+        try {
+            await router.push('/');
+            expect(navigate).toHaveBeenCalledWith('/');
+            expect(router.currentRoute.value.path).toBe('/login');
+        } finally {
+            navigate.mockRestore();
+        }
     });
 
     it('allows authenticated users to enter protected routes', async () => {

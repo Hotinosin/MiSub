@@ -1,4 +1,4 @@
-import { createRouter, createWebHistory } from 'vue-router';
+import { createRouter, createWebHistory, START_LOCATION } from 'vue-router';
 import { isChunkLoadError, shouldReloadForChunkError } from '../utils/chunk-reload.js';
 import { t } from '../i18n/index.js';
 
@@ -113,15 +113,25 @@ router.onError((error) => {
 });
 
 // Navigation guard
-router.beforeEach((to) => {
+router.beforeEach((to, from) => {
     if (typeof document !== 'undefined') {
         const title = translateRouteTitle(to, t);
         document.title = title ? `${title} - MISUB` : 'MISUB';
     }
 
-    if (!to.meta.requiresAuth) return true;
-
     const context = authContextResolver() || {};
+    if (
+        to.name === 'Home' &&
+        from !== START_LOCATION &&
+        context.state === 'loggedOut' &&
+        context.enablePublicPage === false
+    ) {
+        // Let Pages Functions apply the configured home redirect or 404 response.
+        window.location.replace(to.fullPath);
+        return false;
+    }
+
+    if (!to.meta.requiresAuth) return true;
     if (context.state === 'loading') return true;
     if (context.state === 'loggedIn') return true;
 

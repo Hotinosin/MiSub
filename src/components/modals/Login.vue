@@ -1,9 +1,11 @@
 <script setup>
     import { ref } from 'vue';
+    import { useSessionStore } from '../../stores/session.js';
     import { useI18n } from '../../i18n/index.js';
     import Button from '../ui/Button.vue';
 
     const { t } = useI18n();
+    const sessionStore = useSessionStore();
 
     const emit = defineEmits(['success']);
     const password = ref('');
@@ -206,7 +208,10 @@
             </form>
         </div>
 
-        <div class="mt-8 text-center animate-fade-in-up animation-delay-300">
+        <div
+            v-if="sessionStore.publicConfig?.enablePublicPage !== false"
+            class="mt-8 text-center animate-fade-in-up animation-delay-300"
+        >
             <a
                 href="/"
                 class="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-gray-100 dark:bg-white/5 hover:bg-gray-200 dark:hover:bg-white/10 text-sm text-gray-500 dark:text-gray-400 font-medium transition-all hover:-translate-y-0.5 hover:shadow-lg"
