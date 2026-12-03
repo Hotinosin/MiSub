@@ -26,7 +26,7 @@ import { resolveRequestContext } from './request-context.js';
 import { resolvePublicProfile } from './profile-resolver.js';
 import { resolveNodeListWithCache } from './cache-manager.js';
 import {
-    clashYamlUsesHttpProviders,
+    canRenderHttpProvidersFromTemplate,
     ProcessorService,
     isIniTemplateSource,
     renderClashHttpProviderProfile,
@@ -623,10 +623,8 @@ function providerTokenData(profileIdentifier, sourceId) {
         .replace(/=+$/, '');
 }
 
-async function respondWithClashProviders(profileIdentifier, config, sources, url, template) {
-    if (!template) return new Response('Could not load the provider template.', { status: 502 });
-
-    const providers = await Promise.all(
+function buildHttpProviders(profileIdentifier, config, sources, url) {
+    return Promise.all(
         sources.map(async (source) => {
             const token = await createSignedToken(
                 config.profileToken,
@@ -643,9 +641,9 @@ async function respondWithClashProviders(profileIdentifier, config, sources, url
             return { name: String(source.name || source.id).trim(), url: providerUrl.href };
         })
     );
-    const rendered = renderClashHttpProviderProfile(template, providers);
-    if (!rendered)
-        return new Response('Invalid template or duplicate provider names.', { status: 400 });
+}
+
+function respondWithClashProviders(rendered) {
     return new Response(rendered, {
         headers: {
             'Content-Type': 'application/x-yaml; charset=utf-8',
@@ -730,9 +728,9 @@ export async function handleMisubRequest(context) {
     const providerMode = url.searchParams.get('providers');
     const httpProviderProfile = providerMode === 'true';
     let targetFormat =
-        providerSource === null
-            ? determineTargetFormat(userAgentHeader, url.searchParams)
-            : 'clash';
+        httpProviderProfile || providerSource !== null
+            ? 'clash'
+            : determineTargetFormat(userAgentHeader, url.searchParams);
     if (
         ((httpProviderProfile || providerSource !== null) && !profileIdentifier) ||
         (httpProviderProfile && providerSource !== null)
@@ -747,6 +745,7 @@ export async function handleMisubRequest(context) {
 
     let targetMisubs;
     let preloadedTemplateText;
+    let httpProviderSources;
     let subName = config.FileName;
     let isProfileExpired = false; // Moved declaration here
 
@@ -864,7 +863,7 @@ export async function handleMisubRequest(context) {
                     targetMisubs.length > 0 &&
                     !profile.manualNodes?.length &&
                     !profile.subProfiles?.length;
-                const checkProviderDefault =
+                const defaultToHttpProviders =
                     providerMode === null &&
                     providerSource === null &&
                     targetFormat === 'clash' &&
@@ -879,42 +878,37 @@ export async function handleMisubRequest(context) {
                         }
                     );
                 }
-                if (httpProviderProfile || (canUseProviders && checkProviderDefault)) {
+                if (httpProviderProfile || (canUseProviders && defaultToHttpProviders)) {
                     const source = resolveProfileTemplateSource(profile, config);
-                    const remoteYaml =
+                    const canRenderLocally =
+                        !isExternalMode ||
+                        shouldRenderClashYamlProfileTemplateLocally({
+                            isExternalMode,
+                            targetFormat: 'clash',
+                            templateSource: source,
+                        });
+                    httpProviderSources = canRenderLocally ? targetMisubs : undefined;
+                    if (
+                        httpProviderSources &&
                         source.kind === 'remote' &&
-                        !isIniTemplateSource(source) &&
-                        (!isExternalMode ||
-                            httpProviderProfile ||
-                            shouldRenderClashYamlProfileTemplateLocally({
-                                isExternalMode,
-                                targetFormat,
-                                templateSource: source,
-                            }));
-                    if (httpProviderProfile && !remoteYaml) {
-                        return new Response(
-                            'HTTP provider mode needs a remote Clash YAML template.',
-                            {
-                                status: 400,
-                            }
-                        );
-                    }
-                    if (remoteYaml) {
+                        !isIniTemplateSource(source)
+                    ) {
                         preloadedTemplateText = await fetchTransformTemplate(
                             storageAdapter,
                             source.value
                         ).catch(() => undefined);
-                        if (
-                            httpProviderProfile ||
-                            clashYamlUsesHttpProviders(preloadedTemplateText)
-                        ) {
-                            return respondWithClashProviders(
+                        if (canRenderHttpProvidersFromTemplate(preloadedTemplateText)) {
+                            const providers = await buildHttpProviders(
                                 profileIdentifier,
                                 config,
                                 targetMisubs,
-                                url,
-                                preloadedTemplateText
+                                url
                             );
+                            const rendered = renderClashHttpProviderProfile(
+                                preloadedTemplateText,
+                                providers
+                            );
+                            if (rendered) return respondWithClashProviders(rendered);
                         }
                     }
                 }
@@ -1481,6 +1475,23 @@ export async function handleMisubRequest(context) {
                     Object.entries(rendered.headers || {}).forEach(([key, value]) =>
                         responseHeaders.set(key, value)
                     );
+                    if (httpProviderSources) {
+                        const providers = await buildHttpProviders(
+                            profileIdentifier,
+                            config,
+                            httpProviderSources,
+                            url
+                        );
+                        const providerConfig = renderClashHttpProviderProfile(
+                            rendered.content,
+                            providers,
+                            { moveNodes: true }
+                        );
+                        if (providerConfig) {
+                            responseHeaders.set('X-MiSub-Provider-Mode', 'http');
+                            return new Response(providerConfig, { headers: responseHeaders });
+                        }
+                    }
                     return new Response(rendered.content, { headers: responseHeaders });
                 }
             } catch (err) {
@@ -1662,6 +1673,22 @@ export async function handleMisubRequest(context) {
                 storageAdapter,
                 userInfoHeader,
             });
+
+            if (httpProviderSources && targetFormat === 'clash') {
+                const providers = await buildHttpProviders(
+                    profileIdentifier,
+                    config,
+                    httpProviderSources,
+                    url
+                );
+                const rendered = renderClashHttpProviderProfile(finalContent, providers, {
+                    moveNodes: true,
+                });
+                if (rendered) {
+                    finalContent = rendered;
+                    resultHeaders['X-MiSub-Provider-Mode'] = 'http';
+                }
+            }
 
             // [Subconverter API] 处理 list=true 逻辑：仅输出节点片段
             if (urlList) {

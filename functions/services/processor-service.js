@@ -76,6 +76,7 @@ export function renderClashProviderPayload(nodeList, options) {
 }
 
 const HTTP_PROVIDERS_SETTING = 'x-misub-http-providers';
+const LEGACY_PROVIDER_PLACEHOLDER = 'template-placeholder';
 
 function parseClashYamlProfileTemplate(templateText) {
     if (typeof templateText !== 'string' || templateText.trim() === '') return null;
@@ -94,16 +95,69 @@ export function isClashYamlProfileTemplate(templateText) {
     return Boolean(parseClashYamlProfileTemplate(templateText));
 }
 
-export function clashYamlUsesHttpProviders(templateText) {
-    return parseClashYamlProfileTemplate(templateText)?.[HTTP_PROVIDERS_SETTING] === true;
+function hasLegacyProviderPlaceholder(config) {
+    const provider = config['proxy-providers']?.[LEGACY_PROVIDER_PLACEHOLDER];
+    return (
+        provider?.type === 'inline' &&
+        provider.payload?.length === 1 &&
+        provider.payload[0]?.type === 'direct' &&
+        provider.payload[0]?.name === 'template-placeholder-direct'
+    );
 }
 
-export function renderClashHttpProviderProfile(templateText, sources) {
+export function canRenderHttpProvidersFromTemplate(templateText) {
+    const config = parseClashYamlProfileTemplate(templateText);
+    if (!config || config['x-misub-chain-proxy'] || config.proxies?.length) return false;
+
+    const groups = new Set(config['proxy-groups'].map((group) => group?.name));
+    const builtin = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE']);
+    const hasPlaceholder = hasLegacyProviderPlaceholder(config);
+    return (
+        config['proxy-groups'].some(
+            (group) =>
+                group?.['include-all-proxies'] ||
+                group?.['include-all-providers'] ||
+                group?.['include-all'] ||
+                (hasPlaceholder && group?.use?.includes(LEGACY_PROVIDER_PLACEHOLDER))
+        ) &&
+        config['proxy-groups'].every((group) =>
+            (group?.proxies || []).every((name) => groups.has(name) || builtin.has(name))
+        )
+    );
+}
+
+function moveInlineNodesToProviders(config, providerNames) {
+    if (!Array.isArray(config.proxies)) return;
+
+    // Chain-template nodes are generated from the template and have no provider URL.
+    const providerNodes = new Set(
+        config.proxies.filter((proxy) => !proxy['dialer-proxy']).map((proxy) => proxy.name)
+    );
+    config.proxies = config.proxies.filter((proxy) => !providerNodes.has(proxy.name));
+    for (const group of config['proxy-groups']) {
+        if (!Array.isArray(group?.proxies)) continue;
+
+        const members = new Set(group.proxies.filter((name) => providerNodes.has(name)));
+        if (members.size === 0) continue;
+
+        group.proxies = group.proxies.filter((name) => !members.has(name));
+        group.use = [...new Set([...(group.use || []), ...providerNames])];
+        if (members.size < providerNodes.size && !group.filter) {
+            // Preserve exact membership for groups generated from a subset of inline nodes.
+            const escaped = [...members].map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+            group.filter = `^(?:${escaped.join('|')})$`;
+        }
+    }
+}
+
+export function renderClashHttpProviderProfile(templateText, sources, { moveNodes = false } = {}) {
     const config = parseClashYamlProfileTemplate(templateText);
     if (!config) return '';
     delete config[HTTP_PROVIDERS_SETTING];
     const defaults = config['proxy-providers-general'];
     const existing = config['proxy-providers'] || {};
+    const hasPlaceholder = hasLegacyProviderPlaceholder(config);
+    if (hasPlaceholder) delete existing[LEGACY_PROVIDER_PLACEHOLDER];
     const providers = new Map();
     for (const source of sources) {
         const name = source.name;
@@ -116,7 +170,18 @@ export function renderClashHttpProviderProfile(templateText, sources) {
         });
     }
 
+    if (moveNodes) moveInlineNodesToProviders(config, [...providers.keys()]);
+
     for (const group of config['proxy-groups']) {
+        if (hasPlaceholder && Array.isArray(group?.use)) {
+            group.use = [
+                ...new Set(
+                    group.use.flatMap((name) =>
+                        name === LEGACY_PROVIDER_PLACEHOLDER ? [...providers.keys()] : [name]
+                    )
+                ),
+            ];
+        }
         if (group?.['include-all-proxies'] === true) {
             delete group['include-all-proxies'];
             group.use = [...new Set([...(group.use || []), ...providers.keys()])];

@@ -84,7 +84,6 @@ describe('handleMisubRequest regression coverage', () => {
                     return new Response(`
 mixed-port: 7890
 external-controller: "[::]:9090"
-x-misub-http-providers: true
 proxy-providers-general:
   interval: 259200
   override:
@@ -173,6 +172,68 @@ rules:
 
         profile.subscriptions = ['us', 'us-la', 'sg'];
         expect((await request(jpUrl)).status).toBe(404);
+    });
+
+    it.each(['builtin', 'ini'])('defaults %s Clash output to HTTP providers', async (kind) => {
+        const templateUrl = 'https://templates.example/rules.ini';
+        const subscriptions = ['JP', 'US'].map((name) => ({
+            id: name,
+            name,
+            enabled: true,
+            url: `https://airport.example/${name}`,
+        }));
+        createAdapter.mockReturnValue(
+            createStorageAdapter({
+                settings: { profileToken: 'profile-token', enableFlagEmoji: false },
+                subscriptions,
+                profiles: [
+                    {
+                        id: 'ho',
+                        linkId: 'ho-link',
+                        name: 'Ho',
+                        enabled: true,
+                        subscriptions: ['JP', 'US'],
+                        ...(kind === 'ini'
+                            ? { transformConfigMode: 'custom', transformConfig: templateUrl }
+                            : { transformConfigMode: 'builtin' }),
+                    },
+                ],
+            })
+        );
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async (input) => {
+                const url = input instanceof Request ? input.url : String(input);
+                if (url === templateUrl) {
+                    return new Response(
+                        '[custom]\ncustom_proxy_group=Tokyo\x60select\x60(JP)\n' +
+                            'ruleset=Tokyo,[]FINAL\n'
+                    );
+                }
+                const name = new URL(url).pathname.slice(1);
+                return new Response(`trojan://pass@${name}.example:443#${name}-01`);
+            })
+        );
+        silenceExpectedRequestLogs();
+        const { handleMisubRequest } =
+            await import('../../functions/modules/subscription/main-handler.js');
+        const response = await handleMisubRequest({
+            request: new Request('https://misub.example/profile-token/ho-link?clash', {
+                headers: { 'User-Agent': 'mihomo/1.19' },
+            }),
+            env: {},
+            waitUntil: vi.fn(),
+        });
+        const result = yaml.load(await response.text());
+        expect(response.status).toBe(200);
+        expect(Object.keys(result['proxy-providers'])).toEqual(['JP', 'US']);
+        expect(result.proxies).toEqual([]);
+        const group = result['proxy-groups'].find((item) =>
+            kind === 'ini' ? item.name === 'Tokyo' : item.name.includes('日本节点')
+        );
+        expect(group.use).toEqual(['JP', 'US']);
+        expect(new RegExp(group.filter).test('JP-01')).toBe(true);
+        expect(new RegExp(group.filter).test('US-01')).toBe(false);
     });
 
     it('uses the real storage adapter for per-subscription protective node cache', async () => {
