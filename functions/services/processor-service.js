@@ -136,10 +136,6 @@ export function renderClashYamlProfileTemplate(templateText, nodeList, options =
     return yaml.dump(
         {
             ...config,
-            'allow-lan': false,
-            'bind-address': '127.0.0.1',
-            ipv6: false,
-            'external-controller': '127.0.0.1:9090',
             dns: resolveSafeDnsConfig(config.dns, {
                 mode: options.dnsMode,
                 proxyGroup: '🌐 DNS 出口',

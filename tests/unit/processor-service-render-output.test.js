@@ -108,6 +108,10 @@ MATCH,MyGroup
                         `
 mode: rule
 mixed-port: 7890
+allow-lan: true
+bind-address: "*"
+ipv6: true
+external-controller: "[::]:9090"
 proxy-groups:
   - name: 🚀 节点选择
     type: select
@@ -149,6 +153,12 @@ rules:
 
         expect(result.contentType).toBe('application/x-yaml; charset=utf-8');
         expect(result.headers['X-MiSub-Template-Mode']).toBe('clash-yaml-profile');
+        expect(yaml.load(result.content)).toMatchObject({
+            'allow-lan': true,
+            'bind-address': '*',
+            ipv6: true,
+            'external-controller': '[::]:9090',
+        });
         expect(result.content).toContain('proxy-groups:');
         expect(result.content).toContain('name: 🚀 节点选择');
         expect(result.content).toContain('name: 🇭🇰 香港');
@@ -182,6 +192,9 @@ rules:
         });
 
         const output = yaml.load(result.content);
+        for (const field of ['allow-lan', 'bind-address', 'ipv6', 'external-controller']) {
+            expect(output).not.toHaveProperty(field);
+        }
         const originalProxies = output.proxies.filter((proxy) => !proxy['dialer-proxy']);
         const chainedProxies = output.proxies.filter(
             (proxy) => proxy['dialer-proxy'] === '🔗 链式前置'
