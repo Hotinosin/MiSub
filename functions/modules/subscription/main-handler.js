@@ -25,7 +25,12 @@ import {
 import { resolveRequestContext } from './request-context.js';
 import { resolvePublicProfile } from './profile-resolver.js';
 import { resolveNodeListWithCache } from './cache-manager.js';
-import { ProcessorService } from '../../services/processor-service.js';
+import {
+    ProcessorService,
+    isIniTemplateSource,
+    renderClashHttpProviderProfile,
+    renderClashProviderPayload,
+} from '../../services/processor-service.js';
 import { logAccessSuccess, shouldSkipLogging as shouldSkipAccessLog } from './access-logger.js';
 import {
     isNodePersistenceEnabled,
@@ -38,7 +43,7 @@ import {
     isMetaCore,
     isHiddifyAgent,
 } from './user-agent-utils.js'; // [Added] Import centralized util
-import { authMiddleware } from '../auth-middleware.js';
+import { authMiddleware, createSignedToken, verifySignedToken } from '../auth-middleware.js';
 import { transformBuiltinSubscription } from './transformer-factory.js';
 import { fetchTransformTemplate } from './transform-template-cache.js';
 import {
@@ -593,6 +598,82 @@ export function shouldRenderClashYamlProfileTemplateLocally({
     }
 }
 
+function resolveProfileTemplateSource(profile, config) {
+    const globalTemplateUrl = resolveTemplateUrl(
+        config.transformConfigMode,
+        config.transformConfig,
+        ''
+    );
+    return resolveTemplateSource(
+        profile
+            ? resolveTemplateUrl(
+                  profile.transformConfigMode,
+                  profile.transformConfig,
+                  globalTemplateUrl
+              )
+            : globalTemplateUrl
+    );
+}
+
+function providerTokenData(profileIdentifier, sourceId) {
+    return base64EncodeUtf8(JSON.stringify(['clash-provider', profileIdentifier, sourceId]))
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/, '');
+}
+
+async function respondWithClashProviders(
+    profile,
+    profileIdentifier,
+    config,
+    sources,
+    url,
+    storageAdapter
+) {
+    if (!sources.length || profile.manualNodes?.length || profile.subProfiles?.length) {
+        return new Response('Select direct subscription sources for HTTP provider mode.', {
+            status: 400,
+        });
+    }
+
+    const templateSource = resolveProfileTemplateSource(profile, config);
+    if (templateSource.kind !== 'remote' || isIniTemplateSource(templateSource)) {
+        return new Response('HTTP provider mode needs a remote Clash YAML template.', {
+            status: 400,
+        });
+    }
+    const template = await fetchTransformTemplate(storageAdapter, templateSource.value);
+    if (!template) return new Response('Could not load the provider template.', { status: 502 });
+
+    const providers = await Promise.all(
+        sources.map(async (source) => {
+            const token = await createSignedToken(
+                config.profileToken,
+                providerTokenData(profileIdentifier, source.id)
+            );
+            const providerUrl = new URL(`/sub/${token}/${profileIdentifier}`, url.origin);
+            for (const key of ['include', 'exclude', 'rename', 'emoji', 'udp', 'tfo', 'scv']) {
+                if (url.searchParams.has(key)) {
+                    providerUrl.searchParams.set(key, url.searchParams.get(key));
+                }
+            }
+            providerUrl.searchParams.set('provider-source', source.id);
+            providerUrl.searchParams.set('refresh', '1');
+            return { name: String(source.name || source.id).trim(), url: providerUrl.href };
+        })
+    );
+    const rendered = renderClashHttpProviderProfile(template, providers);
+    if (!rendered)
+        return new Response('Invalid template or duplicate provider names.', { status: 400 });
+    return new Response(rendered, {
+        headers: {
+            'Content-Type': 'application/x-yaml; charset=utf-8',
+            'Cache-Control': 'no-store, no-cache',
+            'X-MiSub-Mode': 'clash-http-provider-profile',
+        },
+    });
+}
+
 /**
  * 处理MiSub订阅请求
  * @param {Object} context - Cloudflare上下文
@@ -664,6 +745,14 @@ export async function handleMisubRequest(context) {
 
     context.url = url; // [核心修复] 将 url 挂载到 context，确保后续服务能获取到 debug 参数
     const { token, profileIdentifier } = resolveRequestContext(url, config, allProfiles);
+    const providerSource = url.searchParams.get('provider-source');
+    const httpProviderProfile = url.searchParams.get('providers') === 'true';
+    if (
+        ((httpProviderProfile || providerSource !== null) && !profileIdentifier) ||
+        (httpProviderProfile && providerSource !== null)
+    ) {
+        return new Response('Not Found', { status: 404 });
+    }
 
     console.log(
         `[MiSub Parse] Token: ${maskSensitiveLogValue(token)}, Profile: ${maskSensitiveLogValue(profileIdentifier)}`
@@ -702,7 +791,12 @@ export async function handleMisubRequest(context) {
 
     if (profileIdentifier) {
         // [修正] 使用 config 變量
-        if (!token || token !== config.profileToken) {
+        const authorized =
+            providerSource === null
+                ? token && token === config.profileToken
+                : (await verifySignedToken(config.profileToken, token)) ===
+                  providerTokenData(profileIdentifier, providerSource);
+        if (!authorized) {
             // [伪装加固] 不使用裸 403/403 文本响应：403 会暴露「该地址存在一个受保护的服务」，
             // 与首页的伪装行为形成差异，可被扫描器识别。改为返回伪装页（或 404），
             // 与未授权的 SPA 路由行为保持一致。
@@ -726,6 +820,9 @@ export async function handleMisubRequest(context) {
             }
 
             if (isProfileExpired) {
+                if (httpProviderProfile || providerSource !== null) {
+                    return new Response('Not Found', { status: 404 });
+                }
                 subName = profile.name; // Still use profile name for filename
                 targetMisubs = [
                     {
@@ -776,9 +873,24 @@ export async function handleMisubRequest(context) {
                     });
                 }
 
+                if (httpProviderProfile) {
+                    return respondWithClashProviders(
+                        profile,
+                        profileIdentifier,
+                        config,
+                        targetMisubs,
+                        url,
+                        storageAdapter
+                    );
+                }
+                if (providerSource !== null) {
+                    targetMisubs = targetMisubs.filter((source) => source.id === providerSource);
+                    if (!targetMisubs.length) return new Response('Not Found', { status: 404 });
+                }
+
                 // 2. Add manual nodes in order defined by profile
                 const profileNodeIds = profile.manualNodes || [];
-                if (Array.isArray(profileNodeIds)) {
+                if (providerSource === null && Array.isArray(profileNodeIds)) {
                     profileNodeIds.forEach((id) => {
                         const node = misubMap.get(id);
                         if (
@@ -794,7 +906,11 @@ export async function handleMisubRequest(context) {
 
                 // 3. Add sub-profiles in order defined by profile (嵌套组合订阅)
                 const profileSubProfileIds = profile.subProfiles || [];
-                if (Array.isArray(profileSubProfileIds) && profileSubProfileIds.length > 0) {
+                if (
+                    providerSource === null &&
+                    Array.isArray(profileSubProfileIds) &&
+                    profileSubProfileIds.length > 0
+                ) {
                     for (const subProfileId of profileSubProfileIds) {
                         if (
                             !subProfileId ||
@@ -839,6 +955,7 @@ export async function handleMisubRequest(context) {
             // 仅在非回调请求时及非内部请求时增加计数(避免重复计数)
             // 且仅当开启访问日志时才计数
             if (
+                providerSource === null &&
                 !url.searchParams.has('callback_token') &&
                 !shouldSkipLogging &&
                 config.enableAccessLog
@@ -879,7 +996,10 @@ export async function handleMisubRequest(context) {
     }
 
     // 使用统一的确定目标格式的方法（此方法中包含了处理各类客户端如 Surge 等对应版本的最新支持规则）
-    let targetFormat = determineTargetFormat(userAgentHeader, url.searchParams);
+    let targetFormat =
+        providerSource === null
+            ? determineTargetFormat(userAgentHeader, url.searchParams)
+            : 'clash';
 
     // [Access Log] Record access log and stats if enabled
     if (!url.searchParams.has('callback_token') && !shouldSkipLogging && config.enableAccessLog) {
@@ -897,7 +1017,7 @@ export async function handleMisubRequest(context) {
     } else {
         // 只有显式开启才注入伪节点：undefined / 缺失一律按关闭处理，
         // 避免老设置或异常数据导致关掉开关后仍出现「流量剩余 / 到期时间」。
-        if (config.enableTrafficNode === true) {
+        if (providerSource === null && config.enableTrafficNode === true) {
             const totalUserInfo = mergeSubscriptionUserInfo(context, targetMisubs);
             const profileExpireTimestamp = currentProfile?.expiresAt
                 ? Math.floor(new Date(currentProfile.expiresAt).getTime() / 1000)
@@ -936,19 +1056,7 @@ export async function handleMisubRequest(context) {
     const profileSub = currentProfile?.subconverter || {};
     const globalSub = config.subconverter || {};
 
-    const globalTemplateUrl = resolveTemplateUrl(
-        config.transformConfigMode,
-        config.transformConfig,
-        ''
-    );
-    const templateUrl = currentProfile
-        ? resolveTemplateUrl(
-              currentProfile.transformConfigMode,
-              currentProfile.transformConfig,
-              globalTemplateUrl
-          )
-        : globalTemplateUrl;
-    const templateSource = resolveTemplateSource(templateUrl);
+    const templateSource = resolveProfileTemplateSource(currentProfile, config);
 
     // [逻辑统一] 规则等级：URL 参数 > 订阅组设置 > 全局设置 > 默认值 (std)
     // [重要变更] 如果使用了远程自定义配置 (templateSource.kind === 'remote')，则完全禁用内置等级 (强制为 none)
@@ -975,10 +1083,10 @@ export async function handleMisubRequest(context) {
     const isChinaClient = clientCountryCode ? clientCountryCode === 'CN' : true;
 
     // === 缓存机制：快速响应客户端请求 ===
-    const cacheKey = generateCacheKey(
-        profileIdentifier ? 'profile' : 'token',
-        profileIdentifier || token
-    );
+    const cacheKey =
+        providerSource === null
+            ? generateCacheKey(profileIdentifier ? 'profile' : 'token', profileIdentifier || token)
+            : generateCacheKey('provider', JSON.stringify([currentProfile.id, providerSource]));
 
     // 检查是否强制刷新（通过 URL 参数）
     const forceRefresh =
@@ -1203,6 +1311,30 @@ export async function handleMisubRequest(context) {
     });
 
     console.log(`[MiSub Nodes] Count/Length: ${combinedNodeList ? combinedNodeList.length : 0}`);
+
+    if (providerSource !== null) {
+        const payload = renderClashProviderPayload(combinedNodeList, {
+            addFlagEmoji: resolveAddFlagEmoji(currentProfile, config),
+            enableUdp: urlUdp === null ? shouldEnableUdp : urlUdp === 'true' || urlUdp === '1',
+            enableTfo: urlTfo === 'true' || urlTfo === '1',
+            skipCertVerify:
+                urlScv === null ? shouldSkipCertificateVerify : urlScv === 'true' || urlScv === '1',
+        });
+        if (!payload)
+            return new Response('Provider source returned no valid nodes.', { status: 502 });
+        const headers = new Headers({
+            'Content-Type': 'application/x-yaml; charset=utf-8',
+            'Cache-Control': 'no-store, no-cache',
+            'X-MiSub-Mode': 'clash-http-provider',
+        });
+        const userInfo = buildUserInfoHeaderFromSubscriptions(
+            context,
+            targetMisubs,
+            currentProfile.expiresAt
+        );
+        if (userInfo) headers.set('Subscription-Userinfo', userInfo);
+        return new Response(payload, { headers });
+    }
 
     const domain = url.hostname;
     const mergedExpireTimestamp = mergeSubscriptionUserInfo(context, targetMisubs).expire;

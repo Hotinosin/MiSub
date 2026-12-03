@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import yaml from 'js-yaml';
 
 const createAdapter = vi.fn();
 const getStorageType = vi.fn();
@@ -48,6 +49,116 @@ describe('handleMisubRequest regression coverage', () => {
     afterEach(() => {
         vi.unstubAllGlobals();
         vi.restoreAllMocks();
+    });
+
+    it('renders independently refreshable providers restricted to the profile sources', async () => {
+        const names = ['US', 'US-LA', 'SG', 'JP', 'Private'];
+        const subscriptions = names.map((name) => ({
+            id: name.toLowerCase(),
+            name,
+            enabled: true,
+            url: `https://airport.example/${name}?key=upstream-secret`,
+        }));
+        const templateUrl = 'https://templates.example/ho.yaml';
+        const profile = {
+            id: 'profile-ho',
+            linkId: 'ho-link',
+            name: 'Ho',
+            enabled: true,
+            subscriptions: ['us', 'us-la', 'sg', 'jp'],
+            transformConfigMode: 'custom',
+            transformConfig: templateUrl,
+        };
+        createAdapter.mockReturnValue(
+            createStorageAdapter({
+                settings: { profileToken: 'profile-token', enableFlagEmoji: false },
+                subscriptions,
+                profiles: [profile],
+            })
+        );
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async (input) => {
+                const address = input instanceof Request ? input.url : String(input);
+                if (address === templateUrl) {
+                    return new Response(`
+mixed-port: 7890
+external-controller: "[::]:9090"
+proxy-providers-general:
+  interval: 259200
+  override:
+    client-fingerprint: chrome
+proxies: []
+proxy-groups:
+  - name: Region
+    type: select
+    include-all-proxies: true
+    filter: JP
+rules:
+  - MATCH,Region
+`);
+                }
+                const name = new URL(address).pathname.slice(1);
+                return new Response(`trojan://pass@node.example:443#${name}-test`);
+            })
+        );
+        silenceExpectedRequestLogs();
+        const { handleMisubRequest } =
+            await import('../../functions/modules/subscription/main-handler.js');
+        const request = (url) =>
+            handleMisubRequest({
+                request: new Request(url, { headers: { 'User-Agent': 'mihomo/1.19' } }),
+                env: {},
+                waitUntil: vi.fn(),
+            });
+        const base = 'https://misub.example/profile-token/ho-link';
+        const main = await request(base + '?target=clash&meta=true&providers=true');
+        const text = await main.text();
+        const config = yaml.load(text);
+        expect(main.status).toBe(200);
+        expect(config.proxies).toEqual([]);
+        expect(config.rules).toEqual(['MATCH,Region']);
+        expect(config['external-controller']).toBe('[::]:9090');
+        expect(config['proxy-groups'][0]).toMatchObject({
+            use: names.slice(0, 4),
+            filter: 'JP',
+        });
+        expect(config['proxy-groups'][0]).not.toHaveProperty('include-all-proxies');
+        expect(Object.keys(config['proxy-providers'])).toEqual(names.slice(0, 4));
+        expect(text).not.toContain('upstream-secret');
+        expect(text).not.toContain('profile-token');
+        expect(fetch).toHaveBeenCalledTimes(1);
+
+        for (const name of names.slice(0, 4)) {
+            const provider = config['proxy-providers'][name];
+            expect(provider).toMatchObject({
+                type: 'http',
+                interval: 259200,
+                override: { 'client-fingerprint': 'chrome' },
+            });
+            const url = new URL(provider.url);
+            expect(url.origin).toBe('https://misub.example');
+            expect(url.pathname).toMatch(/^\/sub\/[^/]+\/ho-link$/);
+            const response = await request(provider.url);
+            expect(response.status).toBe(200);
+            const payload = yaml.load(await response.text());
+            expect(Object.keys(payload)).toEqual(['proxies']);
+            expect(payload.proxies.map((proxy) => proxy.name)).toEqual([`${name}-test`]);
+        }
+        const jpUrl = config['proxy-providers'].JP.url;
+        expect(
+            (await request(jpUrl.replace('provider-source=jp', 'provider-source=private'))).status
+        ).toBe(404);
+        expect(
+            (await request(jpUrl.replace('provider-source=jp', 'provider-source=us'))).status
+        ).toBe(404);
+        expect((await request(jpUrl.replace('provider-source=jp', 'providers=true'))).status).toBe(
+            404
+        );
+        expect((await request(jpUrl.replace('/ho-link', '/other-profile'))).status).toBe(404);
+        profile.subscriptions = ['us', 'us-la', 'sg'];
+        expect((await request(jpUrl)).status).toBe(404);
+        expect(fetch).toHaveBeenCalledTimes(5);
     });
 
     it('uses the real storage adapter for per-subscription protective node cache', async () => {

@@ -60,6 +60,21 @@ function deduplicateProxyNames(proxies) {
     });
 }
 
+function buildClashProxies(nodeList, options) {
+    const nodeUrls = String(nodeList || '')
+        .split(/\r?\n+/)
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith('#'));
+    const proxies = urlsToClashProxies(nodeUrls, options).map(stripInternalProxyFields);
+    deduplicateProxyNames(proxies);
+    return proxies;
+}
+
+export function renderClashProviderPayload(nodeList, options) {
+    const proxies = buildClashProxies(nodeList, options);
+    return proxies.length ? yaml.dump({ proxies }, { lineWidth: -1, noRefs: true }) : '';
+}
+
 export function isClashYamlProfileTemplate(templateText) {
     if (typeof templateText !== 'string' || templateText.trim() === '') return false;
 
@@ -75,6 +90,35 @@ export function isClashYamlProfileTemplate(templateText) {
     } catch {
         return false;
     }
+}
+
+export function renderClashHttpProviderProfile(templateText, sources) {
+    if (!isClashYamlProfileTemplate(templateText)) return '';
+
+    const config = yaml.load(templateText);
+    const defaults = config['proxy-providers-general'];
+    const existing = config['proxy-providers'] || {};
+    const providers = new Map();
+    for (const source of sources) {
+        const name = source.name;
+        if (!name || Object.hasOwn(existing, name) || providers.has(name)) return '';
+        providers.set(name, {
+            interval: 259200,
+            ...defaults,
+            type: 'http',
+            url: source.url,
+        });
+    }
+
+    for (const group of config['proxy-groups']) {
+        if (group?.['include-all-proxies'] === true) {
+            delete group['include-all-proxies'];
+            group.use = [...new Set([...(group.use || []), ...providers.keys()])];
+        }
+    }
+
+    config['proxy-providers'] = { ...existing, ...Object.fromEntries(providers) };
+    return yaml.dump(config, { lineWidth: -1, noRefs: true });
 }
 
 /**
@@ -117,15 +161,8 @@ export function renderClashYamlProfileTemplate(templateText, nodeList, options =
         return '';
     }
 
-    const nodeUrls = String(nodeList || '')
-        .split(/\r?\n+/)
-        .map((line) => line.trim())
-        .filter((line) => line && !line.startsWith('#'));
-    const proxies = urlsToClashProxies(nodeUrls, options).map(stripInternalProxyFields);
-    deduplicateProxyNames(proxies);
-
     const chainConfigs = normalizeYamlChainConfigs(config);
-    config.proxies = proxies;
+    config.proxies = buildClashProxies(nodeList, options);
     if (chainConfigs.length > 0) {
         applyMihomoChainProxyToClashConfig(config, {
             chainConfigs,
