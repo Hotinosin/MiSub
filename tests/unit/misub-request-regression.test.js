@@ -84,6 +84,7 @@ describe('handleMisubRequest regression coverage', () => {
                     return new Response(`
 mixed-port: 7890
 external-controller: "[::]:9090"
+x-misub-http-providers: true
 proxy-providers-general:
   interval: 259200
   override:
@@ -112,13 +113,14 @@ rules:
                 waitUntil: vi.fn(),
             });
         const base = 'https://misub.example/profile-token/ho-link';
-        const main = await request(base + '?target=clash&meta=true&providers=true');
+        const main = await request(base + '?clash');
         const text = await main.text();
         const config = yaml.load(text);
         expect(main.status).toBe(200);
         expect(config.proxies).toEqual([]);
         expect(config.rules).toEqual(['MATCH,Region']);
         expect(config['external-controller']).toBe('[::]:9090');
+        expect(config).not.toHaveProperty('x-misub-http-providers');
         expect(config['proxy-groups'][0]).toMatchObject({
             use: names.slice(0, 4),
             filter: 'JP',
@@ -156,9 +158,21 @@ rules:
             404
         );
         expect((await request(jpUrl.replace('/ho-link', '/other-profile'))).status).toBe(404);
+        expect(fetch).toHaveBeenCalledTimes(5);
+
+        const automatic = await request(base);
+        expect(await automatic.text()).toBe(text);
+        const explicit = await request(base + '?clash&providers=true');
+        expect(await explicit.text()).toBe(text);
+        const flat = yaml.load(await (await request(base + '?clash&providers=false')).text());
+        expect(flat.proxies).toHaveLength(4);
+        expect(flat).not.toHaveProperty('proxy-providers');
+        expect(flat).not.toHaveProperty('x-misub-http-providers');
+        const nodes = await (await request(base + '?target=nodes')).text();
+        expect(nodes).toContain('trojan://pass@node.example:443#JP-test');
+
         profile.subscriptions = ['us', 'us-la', 'sg'];
         expect((await request(jpUrl)).status).toBe(404);
-        expect(fetch).toHaveBeenCalledTimes(5);
     });
 
     it('uses the real storage adapter for per-subscription protective node cache', async () => {

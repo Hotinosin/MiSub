@@ -26,6 +26,7 @@ import { resolveRequestContext } from './request-context.js';
 import { resolvePublicProfile } from './profile-resolver.js';
 import { resolveNodeListWithCache } from './cache-manager.js';
 import {
+    clashYamlUsesHttpProviders,
     ProcessorService,
     isIniTemplateSource,
     renderClashHttpProviderProfile,
@@ -622,27 +623,7 @@ function providerTokenData(profileIdentifier, sourceId) {
         .replace(/=+$/, '');
 }
 
-async function respondWithClashProviders(
-    profile,
-    profileIdentifier,
-    config,
-    sources,
-    url,
-    storageAdapter
-) {
-    if (!sources.length || profile.manualNodes?.length || profile.subProfiles?.length) {
-        return new Response('Select direct subscription sources for HTTP provider mode.', {
-            status: 400,
-        });
-    }
-
-    const templateSource = resolveProfileTemplateSource(profile, config);
-    if (templateSource.kind !== 'remote' || isIniTemplateSource(templateSource)) {
-        return new Response('HTTP provider mode needs a remote Clash YAML template.', {
-            status: 400,
-        });
-    }
-    const template = await fetchTransformTemplate(storageAdapter, templateSource.value);
+async function respondWithClashProviders(profileIdentifier, config, sources, url, template) {
     if (!template) return new Response('Could not load the provider template.', { status: 502 });
 
     const providers = await Promise.all(
@@ -746,7 +727,12 @@ export async function handleMisubRequest(context) {
     context.url = url; // [核心修复] 将 url 挂载到 context，确保后续服务能获取到 debug 参数
     const { token, profileIdentifier } = resolveRequestContext(url, config, allProfiles);
     const providerSource = url.searchParams.get('provider-source');
-    const httpProviderProfile = url.searchParams.get('providers') === 'true';
+    const providerMode = url.searchParams.get('providers');
+    const httpProviderProfile = providerMode === 'true';
+    let targetFormat =
+        providerSource === null
+            ? determineTargetFormat(userAgentHeader, url.searchParams)
+            : 'clash';
     if (
         ((httpProviderProfile || providerSource !== null) && !profileIdentifier) ||
         (httpProviderProfile && providerSource !== null)
@@ -760,6 +746,7 @@ export async function handleMisubRequest(context) {
     const shouldSkipLogging = shouldSkipAccessLog(userAgentHeader);
 
     let targetMisubs;
+    let preloadedTemplateText;
     let subName = config.FileName;
     let isProfileExpired = false; // Moved declaration here
 
@@ -873,15 +860,63 @@ export async function handleMisubRequest(context) {
                     });
                 }
 
-                if (httpProviderProfile) {
-                    return respondWithClashProviders(
-                        profile,
-                        profileIdentifier,
-                        config,
-                        targetMisubs,
-                        url,
-                        storageAdapter
+                const canUseProviders =
+                    targetMisubs.length > 0 &&
+                    !profile.manualNodes?.length &&
+                    !profile.subProfiles?.length;
+                const checkProviderDefault =
+                    providerMode === null &&
+                    providerSource === null &&
+                    targetFormat === 'clash' &&
+                    !urlList &&
+                    !url.searchParams.has('callback_token') &&
+                    !isHiddifyAgent(userAgentHeader);
+                if (httpProviderProfile && !canUseProviders) {
+                    return new Response(
+                        'Select direct subscription sources for HTTP provider mode.',
+                        {
+                            status: 400,
+                        }
                     );
+                }
+                if (httpProviderProfile || (canUseProviders && checkProviderDefault)) {
+                    const source = resolveProfileTemplateSource(profile, config);
+                    const remoteYaml =
+                        source.kind === 'remote' &&
+                        !isIniTemplateSource(source) &&
+                        (!isExternalMode ||
+                            httpProviderProfile ||
+                            shouldRenderClashYamlProfileTemplateLocally({
+                                isExternalMode,
+                                targetFormat,
+                                templateSource: source,
+                            }));
+                    if (httpProviderProfile && !remoteYaml) {
+                        return new Response(
+                            'HTTP provider mode needs a remote Clash YAML template.',
+                            {
+                                status: 400,
+                            }
+                        );
+                    }
+                    if (remoteYaml) {
+                        preloadedTemplateText = await fetchTransformTemplate(
+                            storageAdapter,
+                            source.value
+                        ).catch(() => undefined);
+                        if (
+                            httpProviderProfile ||
+                            clashYamlUsesHttpProviders(preloadedTemplateText)
+                        ) {
+                            return respondWithClashProviders(
+                                profileIdentifier,
+                                config,
+                                targetMisubs,
+                                url,
+                                preloadedTemplateText
+                            );
+                        }
+                    }
                 }
                 if (providerSource !== null) {
                     targetMisubs = targetMisubs.filter((source) => source.id === providerSource);
@@ -994,12 +1029,6 @@ export async function handleMisubRequest(context) {
         targetMisubs = allMisubs.filter((s) => s.enabled);
         initEngineFlags(null);
     }
-
-    // 使用统一的确定目标格式的方法（此方法中包含了处理各类客户端如 Surge 等对应版本的最新支持规则）
-    let targetFormat =
-        providerSource === null
-            ? determineTargetFormat(userAgentHeader, url.searchParams)
-            : 'clash';
 
     // [Access Log] Record access log and stats if enabled
     if (!url.searchParams.has('callback_token') && !shouldSkipLogging && config.enableAccessLog) {
@@ -1430,6 +1459,7 @@ export async function handleMisubRequest(context) {
                     config,
                     builtinOptions,
                     templateSource,
+                    preloadedTemplateText,
                     managedConfigUrl: builtinOptions.managedConfigUrl,
                     storageAdapter,
                     userInfoHeader,
@@ -1627,6 +1657,7 @@ export async function handleMisubRequest(context) {
                 config,
                 builtinOptions,
                 templateSource,
+                preloadedTemplateText,
                 managedConfigUrl,
                 storageAdapter,
                 userInfoHeader,

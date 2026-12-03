@@ -75,27 +75,33 @@ export function renderClashProviderPayload(nodeList, options) {
     return proxies.length ? yaml.dump({ proxies }, { lineWidth: -1, noRefs: true }) : '';
 }
 
-export function isClashYamlProfileTemplate(templateText) {
-    if (typeof templateText !== 'string' || templateText.trim() === '') return false;
+const HTTP_PROVIDERS_SETTING = 'x-misub-http-providers';
+
+function parseClashYamlProfileTemplate(templateText) {
+    if (typeof templateText !== 'string' || templateText.trim() === '') return null;
 
     try {
         const parsed = yaml.load(templateText);
-        return Boolean(
-            parsed &&
-            typeof parsed === 'object' &&
-            !Array.isArray(parsed) &&
-            Array.isArray(parsed['proxy-groups']) &&
-            Array.isArray(parsed.rules)
-        );
+        return Array.isArray(parsed?.['proxy-groups']) && Array.isArray(parsed.rules)
+            ? parsed
+            : null;
     } catch {
-        return false;
+        return null;
     }
 }
 
-export function renderClashHttpProviderProfile(templateText, sources) {
-    if (!isClashYamlProfileTemplate(templateText)) return '';
+export function isClashYamlProfileTemplate(templateText) {
+    return Boolean(parseClashYamlProfileTemplate(templateText));
+}
 
-    const config = yaml.load(templateText);
+export function clashYamlUsesHttpProviders(templateText) {
+    return parseClashYamlProfileTemplate(templateText)?.[HTTP_PROVIDERS_SETTING] === true;
+}
+
+export function renderClashHttpProviderProfile(templateText, sources) {
+    const config = parseClashYamlProfileTemplate(templateText);
+    if (!config) return '';
+    delete config[HTTP_PROVIDERS_SETTING];
     const defaults = config['proxy-providers-general'];
     const existing = config['proxy-providers'] || {};
     const providers = new Map();
@@ -160,6 +166,7 @@ export function renderClashYamlProfileTemplate(templateText, nodeList, options =
     if (!config || typeof config !== 'object' || Array.isArray(config)) {
         return '';
     }
+    delete config[HTTP_PROVIDERS_SETTING];
 
     const chainConfigs = normalizeYamlChainConfigs(config);
     config.proxies = buildClashProxies(nodeList, options);
@@ -233,6 +240,7 @@ export class ProcessorService {
             config,
             builtinOptions = {},
             templateSource = { kind: 'none', value: '' },
+            preloadedTemplateText,
             managedConfigUrl,
             storageAdapter,
             userInfoHeader,
@@ -282,7 +290,8 @@ export class ProcessorService {
             const templateText =
                 builtinTemplateEntry?.content ||
                 customTemplateEntry?.content ||
-                (await fetchTransformTemplate(storageAdapter, remoteTemplateUrl));
+                (preloadedTemplateText ??
+                    (await fetchTransformTemplate(storageAdapter, remoteTemplateUrl)));
             const isIniTemplate = isIniTemplateSource(
                 templateSource,
                 builtinTemplateEntry || customTemplateEntry
